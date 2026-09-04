@@ -13,7 +13,7 @@ try:
 except ImportError:
     EXCEL_DISPONIVEL = False
 
-VERSAO = "V5.18-FINAL"
+VERSAO = "V5.19-FINAL"
 DATA_CADASTRO_FIXO = "01/01/2026"
 
 # ─────────────────────────────────────────────
@@ -329,6 +329,7 @@ def sanitizar_xml_bytes(raw: bytes) -> bytes:
     return raw
 
 def sanitizar_texto_livre(texto: str) -> str:
+    """Remove caracteres que quebram o leiaute pipe do Dominio."""
     if not texto:
         return texto
     return (texto
@@ -359,7 +360,6 @@ def get_text(element, path: str, default: str = "") -> str:
     return default
 
 def fmt_decimal(value: str, decimals: int = 2) -> str:
-    """Formata decimal. Retorna '' quando vazio — uso para codigos, aliquotas, textos."""
     if not value:
         return ""
     try:
@@ -369,7 +369,6 @@ def fmt_decimal(value: str, decimals: int = 2) -> str:
         return str(value)
 
 def fmt_valor(value: str, decimals: int = 2) -> str:
-    """Formata decimal monetario. Retorna '0,00' quando vazio ou zero."""
     if value is None or str(value).strip() == "":
         return f"{0:.{decimals}f}".replace(".", ",")
     try:
@@ -653,7 +652,8 @@ def extrair_dados_impostos_itens(nfe_root, nome_arquivo: str,
         prod = det.find("nfe:prod", NS)
         imp  = det.find("nfe:imposto", NS)
         cod_prod  = get_text(prod, "nfe:cProd")
-        desc_prod = get_text(prod, "nfe:xProd")
+        # ── CORRECAO: sanitizar descricao e unidade para o Excel ──
+        desc_prod = sanitizar_texto_livre(get_text(prod, "nfe:xProd"))
         ncm       = get_text(prod, "nfe:NCM")
         cfop      = get_text(prod, "nfe:CFOP")
         qtd       = get_text(prod, "nfe:qCom")
@@ -929,13 +929,14 @@ def gerar_registro_0000(cnpj_empresa: str) -> str:
 def gerar_registro_0020(emit, dest=None, is_importacao: bool = False) -> str:
     if is_importacao and dest is not None:
         inscricao   = ""
-        razao       = get_text(dest, "nfe:xNome")[:150].upper()
+        # ── CORRECAO: sanitizar razao, fantasia, logradouro, complemento, bairro ──
+        razao       = sanitizar_texto_livre(get_text(dest, "nfe:xNome"))[:150].upper()
         fantasia    = razao[:40]
         ender       = dest.find("nfe:enderDest", NS)
-        logradouro  = get_text(ender, "nfe:xLgr")                 if ender is not None else ""
-        numero      = somente_numeros(get_text(ender, "nfe:nro"))  if ender is not None else ""
-        complemento = get_text(ender, "nfe:xCpl")                 if ender is not None else ""
-        bairro      = get_text(ender, "nfe:xBairro")              if ender is not None else ""
+        logradouro  = sanitizar_texto_livre(get_text(ender, "nfe:xLgr"))                if ender is not None else ""
+        numero      = somente_numeros(get_text(ender, "nfe:nro"))                       if ender is not None else ""
+        complemento = sanitizar_texto_livre(get_text(ender, "nfe:xCpl"))               if ender is not None else ""
+        bairro      = sanitizar_texto_livre(get_text(ender, "nfe:xBairro"))             if ender is not None else ""
         cod_mun     = ""
         cep_raw     = get_text(ender, "nfe:CEP") if ender is not None else ""
         cep         = "" if cep_raw in ("00000000", "") else cep_raw
@@ -948,17 +949,18 @@ def gerar_registro_0020(emit, dest=None, is_importacao: bool = False) -> str:
         contrib     = "N"
     else:
         inscricao    = get_text(emit, "nfe:CNPJ")
-        razao        = get_text(emit, "nfe:xNome")[:150].upper()
+        # ── CORRECAO: sanitizar razao, fantasia, logradouro, complemento, bairro ──
+        razao        = sanitizar_texto_livre(get_text(emit, "nfe:xNome"))[:150].upper()
         fantasia_raw = get_text(emit, "nfe:xFant")
-        fantasia     = fantasia_raw[:40].upper() if fantasia_raw else razao[:40]
+        fantasia     = sanitizar_texto_livre(fantasia_raw)[:40].upper() if fantasia_raw else razao[:40]
         ender        = emit.find("nfe:enderEmit", NS)
-        logradouro   = get_text(ender, "nfe:xLgr")                 if ender is not None else ""
-        numero       = somente_numeros(get_text(ender, "nfe:nro"))  if ender is not None else ""
-        complemento  = get_text(ender, "nfe:xCpl")                 if ender is not None else ""
-        bairro       = get_text(ender, "nfe:xBairro")              if ender is not None else ""
-        cod_mun      = somente_numeros(get_text(ender, "nfe:cMun")) if ender is not None else ""
-        cep          = get_text(ender, "nfe:CEP")                  if ender is not None else ""
-        uf_campo     = get_text(ender, "nfe:UF")                   if ender is not None else ""
+        logradouro   = sanitizar_texto_livre(get_text(ender, "nfe:xLgr"))               if ender is not None else ""
+        numero       = somente_numeros(get_text(ender, "nfe:nro"))                      if ender is not None else ""
+        complemento  = sanitizar_texto_livre(get_text(ender, "nfe:xCpl"))              if ender is not None else ""
+        bairro       = sanitizar_texto_livre(get_text(ender, "nfe:xBairro"))            if ender is not None else ""
+        cod_mun      = somente_numeros(get_text(ender, "nfe:cMun"))                     if ender is not None else ""
+        cep          = get_text(ender, "nfe:CEP")                                       if ender is not None else ""
+        uf_campo     = get_text(ender, "nfe:UF")                                        if ender is not None else ""
         cod_pais     = ""
         ie           = get_text(emit, "nfe:IE")
         crt          = get_text(emit, "nfe:CRT")
@@ -981,9 +983,10 @@ def gerar_registro_0100(det, grupo_padrao: int = 0,
     if prod is None:
         return ""
     cod_prod  = get_text(prod,"nfe:cProd")[:14]
-    descricao = (get_text(prod,"nfe:xProd") or "").upper()
+    # ── CORRECAO: sanitizar descricao e unidade ──
+    descricao = sanitizar_texto_livre((get_text(prod,"nfe:xProd") or "")).upper()
     ncm       = get_text(prod,"nfe:NCM")
-    unidade   = get_text(prod,"nfe:uCom")
+    unidade   = sanitizar_texto_livre(get_text(prod,"nfe:uCom"))
     val_unit  = get_text(prod,"nfe:vUnCom")
     cest      = get_text(prod,"nfe:CEST")
     cfop      = get_text(prod,"nfe:CFOP")
@@ -1119,7 +1122,6 @@ def gerar_registro_1000(nfe_root, cnpj_empresa: str,
     c_mun_fg = get_text(ide, "nfe:cMunFG")
     det_list   = nfe_root.findall("nfe:infNFe/nfe:det", NS)
     cfop_first = get_text(det_list[0].find("nfe:prod", NS), "nfe:CFOP") if det_list else ""
-    # Todos os campos de valor monetario usam fmt_valor → 0,00 quando ausente/zero
     v_nf     = fmt_valor(get_text(total, "nfe:vNF"))
     v_pis    = fmt_valor(get_text(total, "nfe:vPIS"))
     v_cofins = fmt_valor(get_text(total, "nfe:vCOFINS"))
@@ -1387,10 +1389,10 @@ def gerar_registro_1030(det, seq: int, importacao: bool = False,
     v_outro  = get_text(prod,"nfe:vOutro")
     v_desc   = get_text(prod,"nfe:vDesc")
     cfop     = get_text(prod,"nfe:CFOP")
-    unidade  = get_text(prod,"nfe:uCom")
+    # ── CORRECAO: sanitizar unidade ──
+    unidade  = sanitizar_texto_livre(get_text(prod,"nfe:uCom"))
     v_unit   = get_text(prod,"nfe:vUnCom")
     cest     = get_text(prod,"nfe:CEST")
-    # Campos de valor acessorios: fmt_valor → 0,00 quando ausente/zero
     v_frete_item = fmt_valor(get_text(prod, "nfe:vFrete"))
     v_seg_item   = fmt_valor(get_text(prod, "nfe:vSeg"))
     di_node = prod.find("nfe:DI", NS)
@@ -1533,12 +1535,13 @@ def gerar_registro_1097(nfe_root) -> str:
         if di_node is not None:
             tp_via = get_text(di_node,"nfe:tpViaTransp")
     transporta   = transp.find("nfe:transporta", NS)
-    cnpj_transp  = get_text(transporta,"nfe:CNPJ")   if transporta is not None else ""
-    razao_transp = get_text(transporta,"nfe:xNome")  if transporta is not None else ""
-    ie_transp    = get_text(transporta,"nfe:IE")     if transporta is not None else ""
-    end_transp   = get_text(transporta,"nfe:xEnder") if transporta is not None else ""
-    uf_transp    = get_text(transporta,"nfe:UF")     if transporta is not None else ""
-    cmun_transp  = get_text(transporta,"nfe:cMun")   if transporta is not None else ""
+    cnpj_transp  = get_text(transporta,"nfe:CNPJ")                                  if transporta is not None else ""
+    # ── CORRECAO: sanitizar razao e endereco do transportador ──
+    razao_transp = sanitizar_texto_livre(get_text(transporta,"nfe:xNome"))           if transporta is not None else ""
+    ie_transp    = get_text(transporta,"nfe:IE")                                     if transporta is not None else ""
+    end_transp   = sanitizar_texto_livre(get_text(transporta,"nfe:xEnder"))          if transporta is not None else ""
+    uf_transp    = get_text(transporta,"nfe:UF")                                     if transporta is not None else ""
+    cmun_transp  = get_text(transporta,"nfe:cMun")                                   if transporta is not None else ""
     cidade_cod   = somente_numeros(cmun_transp) if cmun_transp else ""
     tipo_insc    = "1" if cnpj_transp else ""
     vol    = transp.find("nfe:vol", NS)
@@ -1775,19 +1778,20 @@ with st.sidebar:
 with st.expander("Instrucoes / Historico de versoes", expanded=False):
     st.markdown("""
         <div class="instrucoes-box">
+        <h4>V5.19-FINAL — sanitizar_texto_livre aplicada em todos os campos de texto livre</h4>
+        <ul>
+          <li><b>0020</b>: xNome, xFant, xLgr, xCpl, xBairro (emit e dest) sanitizados.</li>
+          <li><b>0100</b>: xProd (descricao) e uCom (unidade) sanitizados.</li>
+          <li><b>1030</b>: uCom (unidade) sanitizado.</li>
+          <li><b>1097</b>: xNome e xEnder do transportador sanitizados.</li>
+          <li><b>Excel</b>: xProd na coluna Descricao sanitizado.</li>
+          <li>Pipe <code>|</code> em qualquer campo de texto converte para <code>/</code>,
+              evitando quebra do leiaute na importacao do Dominio Sistemas.</li>
+        </ul>
         <h4>V5.18-FINAL — Tema adaptativo claro/escuro + fmt_valor em todos os campos monetarios</h4>
         <ul>
-          <li><b>Tema adaptativo</b>: CSS com variaveis <code>--tr-*</code> detecta automaticamente
-              o tema claro ou escuro do Windows/Streamlit. Sidebar sempre escura (identidade TR).</li>
-          <li><b>fmt_valor()</b>: todos os campos de valor monetario retornam <b>0,00</b>
-              quando a tag esta ausente ou com valor zero no XML.</li>
-          <li><b>fmt_decimal()</b>: mantida para codigos, aliquotas e textos onde vazio e aceitavel.</li>
-          <li>Correcao aplicada em: 1000, 1020, 1030, 1150, 1151 e resumo.</li>
-        </ul>
-        <h4>V5.16-FINAL — Override COFINS 10,25% → 9,65% (aliquota + valor recalculado)</h4>
-        <ul>
-          <li>COFINS 10,25% substituida por 9,65% com recalculo BC * 9,65% / 100.</li>
-          <li>Registros 1020 (cod 5 e 134) e 1030 corrigidos.</li>
+          <li>CSS com variaveis <code>--tr-*</code> detecta automaticamente o tema do sistema.</li>
+          <li>fmt_valor() retorna <b>0,00</b> quando a tag esta ausente ou com valor zero.</li>
         </ul>
         </div>
     """, unsafe_allow_html=True)
