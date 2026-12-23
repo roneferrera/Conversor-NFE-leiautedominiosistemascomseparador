@@ -13,7 +13,7 @@ try:
 except ImportError:
     EXCEL_DISPONIVEL = False
 
-VERSAO = "V5.19-FINAL"
+VERSAO = "V5.20-FINAL"
 DATA_CADASTRO_FIXO = "01/01/2026"
 
 # ─────────────────────────────────────────────
@@ -139,7 +139,7 @@ TABELA_CST_PIS_COFINS_ENTRADA = {
     "07": "07 - Op. Isenta de Contribuicao",
     "08": "08 - Op. Sem Incidencia da Contribuicao",
     "09": "09 - Op. com Suspensao da Contribuicao",
-    "49": "49 - Outras Operacoes de Entrada",
+    "49": "49 - Outras Operacoes de Saida",
     "50": "50 - Op. com Direito a Credito - Vinc. Excl. a Rec. Nao-Cumulativo",
     "51": "51 - Op. com Direito a Credito - Vinc. Excl. a Rec. Cumulativo",
     "52": "52 - Op. com Direito a Credito - Vinc. a Rec. Nao-Cumulativo e Cumulativo",
@@ -165,18 +165,32 @@ TABELA_CST_PIS_COFINS_ENTRADA = {
     "99": "99 - Outras Operacoes",
 }
 
-CST_ENTRADA_SAIDA = {
+CST_CREDITO = {"50","51","52","53","54","55","56",
+               "60","61","62","63","64","65","66","67"}
+
+CST_SAIDA_PARA_ENTRADA_COM_CREDITO = {
     "01": "50", "02": "50", "03": "50", "04": "70", "05": "75",
     "06": "73", "07": "71", "08": "74", "09": "72", "49": "98",
-    "50": "01", "51": "02", "52": "08", "73": "06", "74": "08",
-    "70": "04", "99": "49",
+}
+
+CST_PARA_ENTRADA_SEM_CREDITO = {
+    "01": "70", "02": "70", "03": "70", "04": "70", "05": "75",
+    "06": "73", "07": "71", "08": "74", "09": "72", "49": "98",
+    **{c: "70" for c in CST_CREDITO},
+}
+
+CST_ENTRADA_PARA_SAIDA = {
+    **{c: "01" for c in CST_CREDITO},
+    "70": "04", "71": "07", "72": "09", "73": "06", "74": "08",
+    "75": "05", "98": "49", "99": "49",
 }
 
 def obter_cst_entrada(cst_norm: str, tem_direito_credito: bool) -> str:
-    CST_SAIDA_SET = {"01","02","03","04","05","06","07","08","09","49","99"}
-    if tem_direito_credito and cst_norm in CST_SAIDA_SET:
-        return CST_ENTRADA_SAIDA.get(cst_norm, cst_norm)
-    return cst_norm
+    mapa = (CST_SAIDA_PARA_ENTRADA_COM_CREDITO if tem_direito_credito
+            else CST_PARA_ENTRADA_SEM_CREDITO)
+    return mapa.get(cst_norm, cst_norm)
+
+MOD_FRETE_DOMINIO = {"0":"C","1":"F","2":"T","3":"R","4":"D","9":"S"}
 
 CFOP_ACUMULADOR_PADRAO = {
     "3101": "1108", "3102": "1157", "3126": "", "3127": "",
@@ -440,6 +454,28 @@ def safe_float(v: str) -> float:
     except (ValueError, TypeError):
         return 0.0
 
+def localizar_grupo_cofins(det):
+    imp = det.find("nfe:imposto", NS)
+    if imp is None:
+        return None
+    cof_node = imp.find("nfe:COFINS", NS)
+    if cof_node is None:
+        return None
+    for ct in ["COFINSAliq","COFINSQtde","COFINSNT","COFINSOutr"]:
+        cn = cof_node.find(f"nfe:{ct}", NS)
+        if cn is not None:
+            return cn
+    return None
+
+def aplicar_override_cofins(aliq_raw: str, bc_raw: str, v_cof_raw: str,
+                            aliq_cof_override: float = None) -> tuple:
+    """Retorna (aliquota, valor, aplicado). Substitui 10,25% pela aliquota de override."""
+    aliq = safe_float(aliq_raw)
+    if aliq_cof_override is not None and abs(aliq - 10.25) < 0.001:
+        valor = round(safe_float(bc_raw) * aliq_cof_override / 100.0, 2)
+        return aliq_cof_override, valor, True
+    return aliq, safe_float(v_cof_raw), False
+
 def parse_xml_seguro(raw_bytes: bytes):
     if not raw_bytes:
         return None, "Arquivo vazio (0 bytes)"
@@ -485,7 +521,7 @@ def resolver_acumulador_por_cfop(cfop: str, mapa_customizado: dict,
         return CFOP_ACUMULADOR_PADRAO[cfop]
     return acumulador_fallback
 
-def calcular_aliquotas_padrao_nota(nfe_root) -> tuple:
+def calcular_aliquotas_padrao_nota(nfe_root, aliq_cof_override: float = None) -> tuple:
     det_list = nfe_root.findall("nfe:infNFe/nfe:det", NS)
     pis_vals, cof_vals = [], []
     for det in det_list:
@@ -507,6 +543,8 @@ def calcular_aliquotas_padrao_nota(nfe_root) -> tuple:
                 cn = cof_node.find(f"nfe:{ct}", NS)
                 if cn is not None:
                     v = safe_float(get_text(cn,"nfe:pCOFINS") or get_text(cn,"nfe:vAliqProd"))
+                    if aliq_cof_override is not None and abs(v - 10.25) < 0.001:
+                        v = aliq_cof_override
                     if v > 0:
                         cof_vals.append(v)
                     break
@@ -515,6 +553,33 @@ def calcular_aliquotas_padrao_nota(nfe_root) -> tuple:
             return 0.0
         return max(set(vals), key=vals.count)
     return majoritaria(pis_vals), majoritaria(cof_vals)
+
+def is_nota_importacao(nfe_root) -> bool:
+    """Importacao = NF-e de entrada (tpNF 0) com CFOP 3xxx."""
+    ide = nfe_root.find("nfe:infNFe/nfe:ide", NS)
+    if get_text(ide, "nfe:tpNF") != "0":
+        return False
+    det_list = nfe_root.findall("nfe:infNFe/nfe:det", NS)
+    if not det_list:
+        return False
+    cfop = get_text(det_list[0].find("nfe:prod", NS), "nfe:CFOP")
+    return cfop.startswith("3")
+
+def classificar_xml(nome: str, raw: bytes) -> tuple:
+    """Retorna ('importacao' | 'ignorado' | 'erro', descricao)."""
+    if not raw:
+        return "erro", f"{nome} (arquivo vazio)"
+    root, erro = parse_xml_seguro(raw)
+    if root is None:
+        return "erro", f"{nome} ({erro})"
+    nfe = normalizar_nfe_root(root)
+    if is_nota_importacao(nfe):
+        return "importacao", ""
+    ide      = nfe.find("nfe:infNFe/nfe:ide", NS)
+    tp_nf    = get_text(ide, "nfe:tpNF") or "N/A"
+    det_list = nfe.findall("nfe:infNFe/nfe:det", NS)
+    cfop     = get_text(det_list[0].find("nfe:prod", NS), "nfe:CFOP") if det_list else ""
+    return "ignorado", f"{nome} (tpNF {tp_nf}, CFOP {cfop or 'N/A'})"
 
 def extrair_xmls_importacao_do_zip(zip_bytes: bytes) -> tuple:
     xmls_importacao, ignorados, erros_parse = [], [], []
@@ -526,42 +591,21 @@ def extrair_xmls_importacao_do_zip(zip_bytes: bytes) -> tuple:
                 if entry.is_dir() or not nome.lower().endswith(".xml"):
                     continue
                 total_xml += 1
+                nome_curto = nome.split("/")[-1]
                 xml_bytes_item = zf.read(nome)
-                if not xml_bytes_item:
-                    erros_parse.append(f"{nome.split('/')[-1]} (arquivo vazio no ZIP)")
-                    continue
-                root, erro = parse_xml_seguro(xml_bytes_item)
-                if root is None:
-                    erros_parse.append(f"{nome.split('/')[-1]} ({erro})")
-                    continue
-                nfe = normalizar_nfe_root(root)
-                det_list = nfe.findall("nfe:infNFe/nfe:det", NS)
-                cfop = ""
-                if det_list:
-                    cfop = get_text(det_list[0].find("nfe:prod", NS), "nfe:CFOP")
-                if cfop.startswith("3"):
+                status, info = classificar_xml(nome_curto, xml_bytes_item)
+                if status == "importacao":
                     xmls_importacao.append({
-                        "nome": nome.split("/")[-1],
+                        "nome": nome_curto,
                         "bytes": sanitizar_xml_bytes(xml_bytes_item)
                     })
+                elif status == "ignorado":
+                    ignorados.append(info)
                 else:
-                    ignorados.append(f"{nome.split('/')[-1]} (CFOP {cfop or 'N/A'})")
+                    erros_parse.append(info)
     except zipfile.BadZipFile:
         return [], 0, [], ["Arquivo ZIP invalido ou corrompido."]
     return xmls_importacao, total_xml, ignorados, erros_parse
-
-def is_nota_importacao(nfe_root) -> bool:
-    dest = nfe_root.find("nfe:infNFe/nfe:dest", NS)
-    if dest is not None:
-        ender = dest.find("nfe:enderDest", NS)
-        if ender is not None and get_text(ender, "nfe:UF") == "EX":
-            return True
-    det_list = nfe_root.findall("nfe:infNFe/nfe:det", NS)
-    if det_list:
-        cfop = get_text(det_list[0].find("nfe:prod", NS), "nfe:CFOP")
-        if cfop.startswith("3"):
-            return True
-    return False
 
 def extrair_cnpj_empresa(nfe_root, cnpj_fallback: str = "") -> tuple:
     importacao = is_nota_importacao(nfe_root)
@@ -636,7 +680,8 @@ def detectar_cofins_1025_nos_arquivos(arquivos: list) -> bool:
 def extrair_dados_impostos_itens(nfe_root, nome_arquivo: str,
                                   aliq_pis_pad: float = 0.0,
                                   aliq_cof_pad: float = 0.0,
-                                  tem_direito_credito: bool = True) -> list:
+                                  tem_direito_credito: bool = True,
+                                  aliq_cof_override: float = None) -> list:
     ide   = nfe_root.find("nfe:infNFe/nfe:ide", NS)
     emit  = nfe_root.find("nfe:infNFe/nfe:emit", NS)
     dest  = nfe_root.find("nfe:infNFe/nfe:dest", NS)
@@ -652,7 +697,6 @@ def extrair_dados_impostos_itens(nfe_root, nome_arquivo: str,
         prod = det.find("nfe:prod", NS)
         imp  = det.find("nfe:imposto", NS)
         cod_prod  = get_text(prod, "nfe:cProd")
-        # ── CORRECAO: sanitizar descricao e unidade para o Excel ──
         desc_prod = sanitizar_texto_livre(get_text(prod, "nfe:xProd"))
         ncm       = get_text(prod, "nfe:NCM")
         cfop      = get_text(prod, "nfe:CFOP")
@@ -717,9 +761,11 @@ def extrair_dados_impostos_itens(nfe_root, nome_arquivo: str,
                 bc_ii = get_text(ii_node,"nfe:vBC")
                 v_ii  = get_text(ii_node,"nfe:vII")
         aliq_pis_f = safe_float(aliq_pis)
-        aliq_cof_f = safe_float(aliq_cof)
+        aliq_cof_f, v_cof_f, _ = aplicar_override_cofins(aliq_cof, bc_cof, v_cof, aliq_cof_override)
         cst_pis_ef = obter_cst_entrada(cst_pis_xml, tem_direito_credito)
         cst_cof_ef = obter_cst_entrada(cst_cof_xml, tem_direito_credito)
+        pis_convertido_credito = cst_pis_ef != cst_pis_xml and cst_pis_ef in CST_CREDITO
+        cof_convertido_credito = cst_cof_ef != cst_cof_xml and cst_cof_ef in CST_CREDITO
         def _f(v): return safe_float(v)
         linhas.append({
             "Arquivo":nome_arquivo,"NF":nNF,"Emissao":dhEmi,"Fornecedor":forn_nome,
@@ -732,9 +778,9 @@ def extrair_dados_impostos_itens(nfe_root, nome_arquivo: str,
             "CST PIS (XML)":cst_pis_xml,"CST PIS (Efet)":cst_pis_ef,"BC PIS":_f(bc_pis),
             "Aliq. PIS %":aliq_pis_f,"V. PIS":_f(v_pis),"CST COF (XML)":cst_cof_xml,
             "CST COF (Efet)":cst_cof_ef,"BC COFINS":_f(bc_cof),"Aliq. COFINS %":aliq_cof_f,
-            "V. COFINS":_f(v_cof),"Aliq. PIS Padrao":aliq_pis_pad,"Aliq. COF Padrao":aliq_cof_pad,
-            "PIS c/ Credito":"SIM" if cst_pis_ef != cst_pis_xml else "NAO",
-            "COF c/ Credito":"SIM" if cst_cof_ef != cst_cof_xml else "NAO",
+            "V. COFINS":v_cof_f,"Aliq. PIS Padrao":aliq_pis_pad,"Aliq. COF Padrao":aliq_cof_pad,
+            "PIS c/ Credito":"SIM" if pis_convertido_credito else "NAO",
+            "COF c/ Credito":"SIM" if cof_convertido_credito else "NAO",
         })
     return linhas
 
@@ -929,7 +975,6 @@ def gerar_registro_0000(cnpj_empresa: str) -> str:
 def gerar_registro_0020(emit, dest=None, is_importacao: bool = False) -> str:
     if is_importacao and dest is not None:
         inscricao   = ""
-        # ── CORRECAO: sanitizar razao, fantasia, logradouro, complemento, bairro ──
         razao       = sanitizar_texto_livre(get_text(dest, "nfe:xNome"))[:150].upper()
         fantasia    = razao[:40]
         ender       = dest.find("nfe:enderDest", NS)
@@ -949,7 +994,6 @@ def gerar_registro_0020(emit, dest=None, is_importacao: bool = False) -> str:
         contrib     = "N"
     else:
         inscricao    = get_text(emit, "nfe:CNPJ")
-        # ── CORRECAO: sanitizar razao, fantasia, logradouro, complemento, bairro ──
         razao        = sanitizar_texto_livre(get_text(emit, "nfe:xNome"))[:150].upper()
         fantasia_raw = get_text(emit, "nfe:xFant")
         fantasia     = sanitizar_texto_livre(fantasia_raw)[:40].upper() if fantasia_raw else razao[:40]
@@ -983,7 +1027,6 @@ def gerar_registro_0100(det, grupo_padrao: int = 0,
     if prod is None:
         return ""
     cod_prod  = get_text(prod,"nfe:cProd")[:14]
-    # ── CORRECAO: sanitizar descricao e unidade ──
     descricao = sanitizar_texto_livre((get_text(prod,"nfe:xProd") or "")).upper()
     ncm       = get_text(prod,"nfe:NCM")
     unidade   = sanitizar_texto_livre(get_text(prod,"nfe:uCom"))
@@ -1072,7 +1115,7 @@ def extrair_pis_cofins(det, importacao: bool = False,
                     res["aliq_cof_e"] = fmt_decimal(aliq_raw, 4)
                 res["cst_cof_e"] = obter_cst_entrada(cst_xml, tem_direito_credito)
                 break
-    res["cst_s"]      = CST_ENTRADA_SAIDA.get(res["cst_e"], "")
+    res["cst_s"]      = CST_ENTRADA_PARA_SAIDA.get(res["cst_e"], "")
     res["aliq_pis_s"] = res["aliq_pis_e"]
     res["aliq_cof_s"] = res["aliq_cof_e"]
     ibs_node = imposto.find("nfe:IBSCBS", NS)
@@ -1106,7 +1149,8 @@ def gerar_registro_0110(det, importacao: bool = False,
 
 def gerar_registro_1000(nfe_root, cnpj_empresa: str,
                         acumulador: str = "1157", especie: str = "36",
-                        importacao: bool = False) -> str:
+                        importacao: bool = False,
+                        aliq_cof_override: float = None) -> str:
     ide   = nfe_root.find("nfe:infNFe/nfe:ide", NS)
     emit  = nfe_root.find("nfe:infNFe/nfe:emit", NS)
     total = nfe_root.find("nfe:infNFe/nfe:total/nfe:ICMSTot", NS)
@@ -1125,6 +1169,20 @@ def gerar_registro_1000(nfe_root, cnpj_empresa: str,
     v_nf     = fmt_valor(get_text(total, "nfe:vNF"))
     v_pis    = fmt_valor(get_text(total, "nfe:vPIS"))
     v_cofins = fmt_valor(get_text(total, "nfe:vCOFINS"))
+    if aliq_cof_override is not None:
+        ajuste_cofins = 0.0
+        for det in det_list:
+            cn = localizar_grupo_cofins(det)
+            if cn is None:
+                continue
+            v_cof_xml = get_text(cn, "nfe:vCOFINS")
+            _, v_cof_novo, aplicado = aplicar_override_cofins(
+                get_text(cn, "nfe:pCOFINS") or get_text(cn, "nfe:vAliqProd"),
+                get_text(cn, "nfe:vBC"), v_cof_xml, aliq_cof_override)
+            if aplicado:
+                ajuste_cofins += v_cof_novo - safe_float(v_cof_xml)
+        v_cofins = fmt_valor(str(round(
+            safe_float(get_text(total, "nfe:vCOFINS")) + ajuste_cofins, 2)))
     v_ipi    = fmt_valor(get_text(total, "nfe:vIPI"))
     v_st     = fmt_valor(get_text(total, "nfe:vST"))
     v_prod   = fmt_valor(get_text(total, "nfe:vProd"))
@@ -1135,7 +1193,7 @@ def gerar_registro_1000(nfe_root, cnpj_empresa: str,
     chave = extrair_chave_nfe(nfe_root)
     transp        = nfe_root.find("nfe:infNFe/nfe:transp", NS)
     mod_frete_cod = get_text(transp, "nfe:modFrete")
-    mod_frete     = {"0":"C","1":"F","2":"S","3":"T","4":"R","5":"D","9":"S"}.get(mod_frete_cod,"C")
+    mod_frete     = MOD_FRETE_DOMINIO.get(mod_frete_cod, "C")
     inf_adic  = nfe_root.find("nfe:infNFe/nfe:infAdic", NS)
     obs_fisco = ""
     if inf_adic is not None:
@@ -1226,59 +1284,76 @@ def gerar_registros_1020(nfe_root, importacao: bool = False,
                 valor = safe_float(get_text(node,"nfe:vICMS"))
                 deson = safe_float(get_text(node,"nfe:vICMSDeson"))
                 if aliq_str not in icms_por_aliq:
-                    icms_por_aliq[aliq_str] = {"bc":0.0,"valor":0.0,"deson":0.0}
+                    icms_por_aliq[aliq_str] = {"bc":0.0,"valor":0.0,"deson":0.0,
+                                               "ipi":0.0,"st":0.0,"prod":0.0}
                 icms_por_aliq[aliq_str]["bc"]    += bc
                 icms_por_aliq[aliq_str]["valor"] += valor
                 icms_por_aliq[aliq_str]["deson"] += deson
+                icms_por_aliq[aliq_str]["ipi"]   += safe_float(
+                    get_text(imp.find("nfe:IPI/nfe:IPITrib", NS), "nfe:vIPI"))
+                icms_por_aliq[aliq_str]["st"]    += safe_float(get_text(node, "nfe:vICMSST"))
+                icms_por_aliq[aliq_str]["prod"]  += safe_float(
+                    get_text(det.find("nfe:prod", NS), "nfe:vProd"))
                 break
-    v_ipi_tot  = fmt_valor(get_text(total,"nfe:vIPI"))
-    v_st_tot   = fmt_valor(get_text(total,"nfe:vST"))
-    v_prod_tot = fmt_valor(get_text(total,"nfe:vProd"))
+    chaves_icms = [k for k, d in sorted(icms_por_aliq.items(), key=lambda x: safe_float(x[0]))
+                   if d["valor"] > 0 or d["bc"] > 0]
+    def ratear(campo: str, total_nota: float) -> dict:
+        # Cada linha de ICMS recebe o valor dos seus itens; a primeira recebe o
+        # restante do total da nota, para que a soma das linhas feche com o total.
+        rateio = {k: round(icms_por_aliq[k][campo], 2) for k in chaves_icms}
+        if chaves_icms:
+            rateio[chaves_icms[0]] = round(
+                total_nota - sum(rateio[k] for k in chaves_icms[1:]), 2)
+        return rateio
+    v_ipi_tot_f = safe_float(get_text(total,"nfe:vIPI"))
+    ipi_rateio  = ratear("ipi",  v_ipi_tot_f)
+    st_rateio   = ratear("st",   safe_float(get_text(total,"nfe:vST")))
+    prod_rateio = ratear("prod", safe_float(get_text(total,"nfe:vProd")))
+    modo_outras = ""
     if importacao:
-        if safe_float(v_ipi_tot.replace(",",".")) > 0:
-            outras_icms = v_ipi_tot
+        if v_ipi_tot_f > 0:
+            modo_outras = "ipi"
         elif detectar_ipi_zero_nao_isento(nfe_root):
-            outras_icms = v_prod_tot
+            modo_outras = "prod"
+    for aliq_str in chaves_icms:
+        dados = icms_por_aliq[aliq_str]
+        if modo_outras == "ipi":
+            outras_icms = fmt_valor(ipi_rateio[aliq_str]) if ipi_rateio[aliq_str] > 0 else ""
+        elif modo_outras == "prod":
+            outras_icms = fmt_valor(prod_rateio[aliq_str])
         else:
             outras_icms = ""
-    else:
-        outras_icms = ""
-    for aliq_str, dados in sorted(icms_por_aliq.items(), key=lambda x: safe_float(x[0])):
-        if dados["valor"] > 0 or dados["bc"] > 0:
-            linhas.append(r1020(1,
-                base=fmt_valor(str(dados["bc"])),
-                aliq=fmt_decimal(aliq_str),
-                valor=fmt_valor(str(dados["valor"])),
-                outras=outras_icms,
-                v_ipi_r="" if outras_icms else v_ipi_tot,
-                v_st_r=v_st_tot, v_cont=v_nf))
+        linhas.append(r1020(1,
+            base=fmt_valor(str(dados["bc"])),
+            aliq=fmt_decimal(aliq_str),
+            valor=fmt_valor(str(dados["valor"])),
+            outras=outras_icms,
+            v_ipi_r="" if outras_icms else fmt_valor(ipi_rateio[aliq_str]),
+            v_st_r=fmt_valor(st_rateio[aliq_str]), v_cont=v_nf))
     ipi_por_aliq = {}
+    ipi_isentas  = 0.0
     for det in det_list:
         imp = det.find("nfe:imposto", NS)
         if imp is None: continue
         ipi_trib = imp.find("nfe:IPI/nfe:IPITrib", NS)
         ipi_nt   = imp.find("nfe:IPI/nfe:IPINT", NS)
         if ipi_trib is not None:
-            aliq_str = get_text(ipi_trib,"nfe:pIPI") or "0"
+            chave_aliq = f"{safe_float(get_text(ipi_trib,'nfe:pIPI')):.4f}"
             bc    = safe_float(get_text(ipi_trib,"nfe:vBC"))
             valor = safe_float(get_text(ipi_trib,"nfe:vIPI"))
-            if aliq_str not in ipi_por_aliq:
-                ipi_por_aliq[aliq_str] = {"bc":0.0,"valor":0.0,"isentas":0.0}
-            ipi_por_aliq[aliq_str]["bc"]    += bc
-            ipi_por_aliq[aliq_str]["valor"] += valor
+            if chave_aliq not in ipi_por_aliq:
+                ipi_por_aliq[chave_aliq] = {"bc":0.0,"valor":0.0}
+            ipi_por_aliq[chave_aliq]["bc"]    += bc
+            ipi_por_aliq[chave_aliq]["valor"] += valor
         elif ipi_nt is not None:
-            v_prod_item = safe_float(get_text(det.find("nfe:prod",NS),"nfe:vProd"))
-            if "0" not in ipi_por_aliq:
-                ipi_por_aliq["0"] = {"bc":0.0,"valor":0.0,"isentas":0.0}
-            ipi_por_aliq["0"]["bc"]      += v_prod_item
-            ipi_por_aliq["0"]["isentas"] += v_prod_item
+            ipi_isentas += safe_float(get_text(det.find("nfe:prod",NS),"nfe:vProd"))
+    if ipi_isentas > 0:
+        linhas.append(r1020(2,
+            base=fmt_valor("0"),
+            isentas=fmt_valor(str(ipi_isentas)), v_cont=v_nf))
     for aliq_str, dados in sorted(ipi_por_aliq.items(), key=lambda x: safe_float(x[0])):
         aliq_f = safe_float(aliq_str)
-        if aliq_f == 0 and dados["isentas"] > 0:
-            linhas.append(r1020(2,
-                base=fmt_valor(str(dados["bc"])),
-                isentas=fmt_valor(str(dados["isentas"])), v_cont=v_nf))
-        elif dados["valor"] > 0 or (dados["bc"] > 0 and aliq_f > 0):
+        if dados["valor"] > 0 or (dados["bc"] > 0 and aliq_f > 0):
             linhas.append(r1020(2,
                 base=fmt_valor(str(dados["bc"])),
                 aliq=fmt_decimal(aliq_str),
@@ -1363,16 +1438,11 @@ def gerar_registros_1020(nfe_root, importacao: bool = False,
         linhas.append(r1020(133,
             base=fmt_valor(str(bc_pis_total)),
             valor=fmt_valor(v_pis_tot), v_cont=v_nf))
+    # 134 = COFINS-Importacao paga no desembaraco: sempre o valor do XML (com adicional).
     if v_cofins_tot and safe_float(v_cofins_tot) > 0:
-        if aliq_cof_override is not None:
-            v_cof_134 = sum(d["valor"] for d in cof_por_aliq.values())
-            linhas.append(r1020(134,
-                base=fmt_valor(str(bc_cof_total)),
-                valor=fmt_valor(str(round(v_cof_134, 2))), v_cont=v_nf))
-        else:
-            linhas.append(r1020(134,
-                base=fmt_valor(str(bc_cof_total)),
-                valor=fmt_valor(v_cofins_tot), v_cont=v_nf))
+        linhas.append(r1020(134,
+            base=fmt_valor(str(bc_cof_total)),
+            valor=fmt_valor(v_cofins_tot), v_cont=v_nf))
     return linhas
 
 def gerar_registro_1030(det, seq: int, importacao: bool = False,
@@ -1389,7 +1459,6 @@ def gerar_registro_1030(det, seq: int, importacao: bool = False,
     v_outro  = get_text(prod,"nfe:vOutro")
     v_desc   = get_text(prod,"nfe:vDesc")
     cfop     = get_text(prod,"nfe:CFOP")
-    # ── CORRECAO: sanitizar unidade ──
     unidade  = sanitizar_texto_livre(get_text(prod,"nfe:uCom"))
     v_unit   = get_text(prod,"nfe:vUnCom")
     cest     = get_text(prod,"nfe:CEST")
@@ -1469,10 +1538,13 @@ def gerar_registro_1030(det, seq: int, importacao: bool = False,
             if gibs is not None:
                 ibs_bc = fmt_valor(get_text(gibs,"nfe:vBC"))
                 cbs_bc = ibs_bc
-                guf = gibs.find("nfe:gIBSUF", NS)
-                if guf is not None:
-                    ibs_aliq = fmt_decimal(get_text(guf,"nfe:pIBSUF"))
-                    ibs_val  = fmt_valor(get_text(guf,"nfe:vIBSUF"))
+                guf  = gibs.find("nfe:gIBSUF", NS)
+                gmun = gibs.find("nfe:gIBSMun", NS)
+                if guf is not None or gmun is not None:
+                    p_ibs = safe_float(get_text(guf,"nfe:pIBSUF")) + safe_float(get_text(gmun,"nfe:pIBSMun"))
+                    v_ibs = safe_float(get_text(guf,"nfe:vIBSUF")) + safe_float(get_text(gmun,"nfe:vIBSMun"))
+                    ibs_aliq = fmt_decimal(str(round(p_ibs, 4)))
+                    ibs_val  = fmt_valor(str(round(v_ibs, 2)))
                 gcbs = gibs.find("nfe:gCBS", NS)
                 if gcbs is not None:
                     cbs_aliq = fmt_decimal(get_text(gcbs,"nfe:pCBS"))
@@ -1526,7 +1598,7 @@ def gerar_registro_1097(nfe_root) -> str:
     if transp is None:
         return ""
     mod_frete_cod = get_text(transp,"nfe:modFrete")
-    mod_frete     = {"0":"C","1":"F","2":"S","3":"T","4":"R","5":"D","9":"S"}.get(mod_frete_cod,"C")
+    mod_frete     = MOD_FRETE_DOMINIO.get(mod_frete_cod, "C")
     frete_conta   = "E" if mod_frete == "C" else "D"
     det_list = nfe_root.findall("nfe:infNFe/nfe:det", NS)
     tp_via = ""
@@ -1536,7 +1608,6 @@ def gerar_registro_1097(nfe_root) -> str:
             tp_via = get_text(di_node,"nfe:tpViaTransp")
     transporta   = transp.find("nfe:transporta", NS)
     cnpj_transp  = get_text(transporta,"nfe:CNPJ")                                  if transporta is not None else ""
-    # ── CORRECAO: sanitizar razao e endereco do transportador ──
     razao_transp = sanitizar_texto_livre(get_text(transporta,"nfe:xNome"))           if transporta is not None else ""
     ie_transp    = get_text(transporta,"nfe:IE")                                     if transporta is not None else ""
     end_transp   = sanitizar_texto_livre(get_text(transporta,"nfe:xEnder"))          if transporta is not None else ""
@@ -1585,7 +1656,7 @@ def converter_xml(xml_content: bytes, cnpj_fallback: str = "",
     cnpj_empresa, origem_cnpj = extrair_cnpj_empresa(nfe, cnpj_fallback)
     if not cnpj_empresa:
         return "", {"erro": "CNPJ nao encontrado. Verifique o XML."}, []
-    aliq_pis_pad, aliq_cof_pad = calcular_aliquotas_padrao_nota(nfe)
+    aliq_pis_pad, aliq_cof_pad = calcular_aliquotas_padrao_nota(nfe, aliq_cof_override)
     lines    = []
     det_list = nfe.findall("nfe:infNFe/nfe:det", NS)
     emit     = nfe.find("nfe:infNFe/nfe:emit", NS)
@@ -1657,7 +1728,8 @@ def converter_xml(xml_content: bytes, cnpj_fallback: str = "",
                         aliq_cof_override=aliq_cof_override,
                     ))
                 produtos_gerados.add(cod)
-    lines.append(gerar_registro_1000(nfe, cnpj_empresa, acumulador, especie, importacao))
+    lines.append(gerar_registro_1000(nfe, cnpj_empresa, acumulador, especie, importacao,
+                                     aliq_cof_override=aliq_cof_override))
     if incluir_1010:
         for r in gerar_registros_1010(nfe):
             lines.append(r)
@@ -1691,25 +1763,24 @@ def converter_xml(xml_content: bytes, cnpj_fallback: str = "",
         if ct not in ibs_gerados:
             ibs_gerados[ct] = {"bc_ibs":0.0,"v_ibs":0.0,"aliq_ibs":"",
                                "bc_cbs":0.0,"v_cbs":0.0,"aliq_cbs":""}
-        try: ibs_gerados[ct]["bc_ibs"] += float(get_text(gibs,"nfe:vBC") or "0")
-        except ValueError: pass
-        guf = gibs.find("nfe:gIBSUF", NS)
-        if guf is not None:
-            try:
-                ibs_gerados[ct]["v_ibs"]   += float(get_text(guf,"nfe:vIBSUF") or "0")
-                ibs_gerados[ct]["aliq_ibs"] = get_text(guf,"nfe:pIBSUF")
-            except ValueError: pass
+        ibs_gerados[ct]["bc_ibs"] += safe_float(get_text(gibs,"nfe:vBC"))
+        guf  = gibs.find("nfe:gIBSUF", NS)
+        gmun = gibs.find("nfe:gIBSMun", NS)
+        if guf is not None or gmun is not None:
+            ibs_gerados[ct]["v_ibs"] += (safe_float(get_text(guf,"nfe:vIBSUF")) +
+                                         safe_float(get_text(gmun,"nfe:vIBSMun")))
+            ibs_gerados[ct]["aliq_ibs"] = str(round(
+                safe_float(get_text(guf,"nfe:pIBSUF")) +
+                safe_float(get_text(gmun,"nfe:pIBSMun")), 4))
         gcbs = gibs.find("nfe:gCBS", NS)
         if gcbs is not None:
-            try:
-                ibs_gerados[ct]["bc_cbs"]  += float(get_text(gibs,"nfe:vBC") or "0")
-                ibs_gerados[ct]["v_cbs"]   += float(get_text(gcbs,"nfe:vCBS") or "0")
-                ibs_gerados[ct]["aliq_cbs"] = get_text(gcbs,"nfe:pCBS")
-            except ValueError: pass
+            ibs_gerados[ct]["bc_cbs"]  += safe_float(get_text(gibs,"nfe:vBC"))
+            ibs_gerados[ct]["v_cbs"]   += safe_float(get_text(gcbs,"nfe:vCBS"))
+            ibs_gerados[ct]["aliq_cbs"] = get_text(gcbs,"nfe:pCBS")
     for ct, d in ibs_gerados.items():
         lines.append(gerar_registro_1150(
             ct, fmt_valor(str(d["bc_ibs"])),
-            fmt_decimal(d["aliq_ibs"]), fmt_valor(str(d["v_ibs"]))
+            fmt_decimal(d["aliq_ibs"]), fmt_valor(str(round(d["v_ibs"], 2)))
         ))
         lines.append(gerar_registro_1151(
             ct, fmt_valor(str(d["bc_cbs"])),
@@ -1728,7 +1799,8 @@ with st.sidebar:
     st.markdown("### Parametros")
     tem_direito_credito = st.checkbox(
         "Tem direito a credito de PIS/COFINS", value=True,
-        help="Marcado: CST de saida convertido para CST de entrada com credito.")
+        help="Marcado: CST de saida convertido para entrada com credito (50). "
+             "Desmarcado: CST convertido para entrada sem credito (70-75 / 98).")
     st.markdown("---")
     st.caption("ℹ️ **Especie** detectada automaticamente pelo `<mod>` do XML.")
     st.caption("ℹ️ **CNPJ** extraido automaticamente do XML (`<emit><CNPJ>`).")
@@ -1778,6 +1850,19 @@ with st.sidebar:
 with st.expander("Instrucoes / Historico de versoes", expanded=False):
     st.markdown("""
         <div class="instrucoes-box">
+        <h4>V5.20-FINAL — correcoes de calculo, CST, frete, IBS e triagem</h4>
+        <ul>
+          <li><b>Triagem</b>: importacao = <code>tpNF 0</code> + CFOP 3xxx, para ZIP e XML avulso.
+              Exportacao e demais notas sao ignoradas e listadas na triagem.</li>
+          <li><b>COFINS 10,25% → 9,65%</b>: total de COFINS do 1000 e relatorio Excel agora
+              acompanham o recalculo. O 1020 codigo 134 mantem o valor pago (XML).</li>
+          <li><b>1020 ICMS</b>: outras / IPI / ST rateados por aliquota, sem duplicar quando a nota
+              tem mais de uma aliquota.</li>
+          <li><b>1020 IPI</b>: isento/NT com base 0,00 e valor em isentas; aliquotas normalizadas.</li>
+          <li><b>Modalidade do frete</b> (NF-e 4.0): 0=C, 1=F, 2=T, 3=R, 4=D, 9=S.</li>
+          <li><b>CST PIS/COFINS</b>: 99 mantido, 49 → 98; sem direito a credito converte para 70-75 / 98.</li>
+          <li><b>IBS</b>: 1030 e 1150 somam <code>gIBSUF</code> + <code>gIBSMun</code>.</li>
+        </ul>
         <h4>V5.19-FINAL — sanitizar_texto_livre aplicada em todos os campos de texto livre</h4>
         <ul>
           <li><b>0020</b>: xNome, xFant, xLgr, xCpl, xBairro (emit e dest) sanitizados.</li>
@@ -1801,7 +1886,8 @@ with st.expander("Instrucoes / Historico de versoes", expanded=False):
 # ─────────────────────────────────────────────
 st.markdown("---")
 st.markdown("#### Upload de arquivos")
-st.caption("Aceita **XML** individuais ou **ZIP** (somente XMLs com CFOP de importacao serao processados).")
+st.caption("Aceita **XML** individuais ou **ZIP**. Somente NF-e de importacao "
+           "(**tpNF 0 + CFOP 3xxx**) sao processadas; as demais sao listadas na triagem.")
 
 uploaded_files = st.file_uploader(
     "Selecione arquivos XML ou um arquivo ZIP",
@@ -1814,6 +1900,8 @@ aliq_cof_override = None
 if uploaded_files:
     arquivos_para_processar = []
     relatorio_zip           = []
+    avulsos = {"zip": "XML(s) avulso(s)", "total": 0, "importacao": 0,
+               "ignorados": [], "erros": []}
     for f in uploaded_files:
         nome_lower = f.name.lower()
         if nome_lower.endswith(".zip"):
@@ -1827,16 +1915,20 @@ if uploaded_files:
                 arquivos_para_processar.append(item)
         elif nome_lower.endswith(".xml"):
             raw = f.read()
-            if raw:
+            avulsos["total"] += 1
+            status, info = classificar_xml(f.name, raw)
+            if status == "importacao":
+                avulsos["importacao"] += 1
                 arquivos_para_processar.append({"nome": f.name, "bytes": sanitizar_xml_bytes(raw)})
+            elif status == "ignorado":
+                avulsos["ignorados"].append(info)
             else:
-                relatorio_zip.append({
-                    "zip": f.name, "total": 0, "importacao": 0,
-                    "ignorados": [], "erros": [f"{f.name} (arquivo vazio)"]
-                })
+                avulsos["erros"].append(info)
+    if avulsos["ignorados"] or avulsos["erros"]:
+        relatorio_zip.append(avulsos)
 
     if relatorio_zip:
-        st.markdown("#### Relatorio de triagem dos ZIPs")
+        st.markdown("#### Relatorio de triagem")
         for rz in relatorio_zip:
             classe = "zip-info" if rz["importacao"] > 0 else "zip-warn"
             st.markdown(
@@ -1863,7 +1955,7 @@ if uploaded_files:
             '<b>⚠️ COFINS com aliquota 10,25% detectada nos XMLs carregados.</b><br>'
             '<small>Ative o toggle abaixo para substituir por 9,65% com recalculo do valor '
             '(BC × 9,65% / 100). O PIS nao sera alterado. Apenas itens com COFINS = 10,25% '
-            'serao afetados.</small>'
+            'serao afetados. O 1020 codigo 134 mantem o valor pago no XML.</small>'
             '</div>',
             unsafe_allow_html=True
         )
@@ -1998,12 +2090,13 @@ if uploaded_files:
         if root_tmp is not None:
             nfe_tmp = normalizar_nfe_root(root_tmp)
             try:
-                aliq_pis_p, aliq_cof_p = calcular_aliquotas_padrao_nota(nfe_tmp)
+                aliq_pis_p, aliq_cof_p = calcular_aliquotas_padrao_nota(nfe_tmp, aliq_cof_override)
                 all_dados_xls.extend(
                     extrair_dados_impostos_itens(
                         nfe_tmp, arq["nome"],
                         aliq_pis_p, aliq_cof_p,
                         tem_direito_credito=tem_direito_credito,
+                        aliq_cof_override=aliq_cof_override,
                     )
                 )
             except Exception:
